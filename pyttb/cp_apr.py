@@ -13,6 +13,7 @@ from typing import Literal, overload
 import numpy as np
 
 import pyttb as ttb
+from pyttb._cp_apr_numba import HAVE_NUMBA, SparseMUKernels
 from pyttb.pyttb_utils import accumarray
 
 
@@ -35,6 +36,7 @@ def cp_apr(  # noqa: PLR0913
     precompinds: bool = True,
     inexact: bool = True,
     lbfgsMem: int = 3,
+    backend: Literal["auto", "numpy", "numba"] = "auto",
 ) -> tuple[ttb.ktensor, ttb.ktensor, dict]:
     """
     Compute non-negative CP with alternating Poisson regression.
@@ -76,6 +78,14 @@ def cp_apr(  # noqa: PLR0913
         PDNR ALGORITHM PARAMETER: Compute inexact Newton steps
     lbfgsMem: int
         PQNR ALGORITHM PARAMETER: Precompute sparse tensor indices
+    backend: str
+        MU ALGORITHM PARAMETER: in {'auto', 'numpy', 'numba'}. 'numba' computes
+        the sparse-tensor updates with compiled single-pass kernels, which avoid
+        the ``nnz x rank`` temporaries of the numpy code (much less memory and
+        faster for large sparse tensors); it requires ``pip install pyttb[numba]``
+        and an :class:`pyttb.sptensor` input. 'auto' uses numba when it is
+        installed and the input is sparse, otherwise numpy. Both backends compute
+        the same iterates up to floating-point summation order.
 
     Returns
     -------
@@ -141,6 +151,7 @@ def cp_apr(  # noqa: PLR0913
             printinneritn,
             kappa,
             kappatol,
+            backend,
         )
         output["algorithm"] = "mu"
         output["params"]["algorithm"] = "mu"
@@ -200,6 +211,7 @@ def tt_cp_apr_mu(  # noqa: PLR0912,PLR0913,PLR0915
     printinneritn: int,
     kappa: float,
     kappatol: float,
+    backend: Literal["auto", "numpy", "numba"] = "auto",
 ) -> tuple[ttb.ktensor, dict]:
     """
     Compute nonnegative CP with alternating Poisson regression.
@@ -229,6 +241,8 @@ def tt_cp_apr_mu(  # noqa: PLR0912,PLR0913,PLR0915
         MU ALGORITHM PARAMETER: Offset to fix complementary slackness
     kappatol:
         MU ALGORITHM PARAMETER: Tolerance on complementary slackness
+    backend:
+        'auto', 'numpy' or 'numba'; see :func:`pyttb.cp_apr`
 
     Notes
     -----
@@ -238,6 +252,8 @@ def tt_cp_apr_mu(  # noqa: PLR0912,PLR0913,PLR0915
 
     """
     N = input_tensor.ndims
+
+    kernels = _select_mu_backend(input_tensor, backend)
 
     # TODO I vote no duplicate error checking, copy error checking from cp_apr for
     #  initial guess here if disagree
@@ -288,7 +304,9 @@ def tt_cp_apr_mu(  # noqa: PLR0912,PLR0913,PLR0915
 
             # Calculate product of all matrices but the n-th
             # Sparse case only calculates entries corresponding to nonzeros in X
-            Pi = calculate_pi(input_tensor, M, rank, n, N)
+            # (the numba kernels form these products on the fly instead)
+            if kernels is None:
+                Pi = calculate_pi(input_tensor, M, rank, n, N)
 
             # Do the multiplicative updates
             for i in range(maxinneriters):
@@ -296,7 +314,10 @@ def tt_cp_apr_mu(  # noqa: PLR0912,PLR0913,PLR0915
                 nInnerIters[iteration] += 1
 
                 # Calculate matrix for multiplicative update
-                Phi[n] = calculate_phi(input_tensor, M, rank, n, Pi, epsDivZero)
+                if kernels is None:
+                    Phi[n] = calculate_phi(input_tensor, M, rank, n, Pi, epsDivZero)
+                else:
+                    Phi[n] = kernels.phi(M.factor_matrices, n, epsDivZero)
 
                 # Check for convergence
                 kktModeViolations[n] = np.max(
@@ -347,7 +368,10 @@ def tt_cp_apr_mu(  # noqa: PLR0912,PLR0913,PLR0915
     # Clean up final result
     M.normalize(sort=True, normtype=1)
 
-    obj = tt_loglikelihood(input_tensor, M)
+    if kernels is None:
+        obj = tt_loglikelihood(input_tensor, M)
+    else:
+        obj = kernels.loglikelihood(M)
 
     if printitn > 0:
         normTensor = input_tensor.norm()
@@ -373,7 +397,9 @@ def tt_cp_apr_mu(  # noqa: PLR0912,PLR0913,PLR0915
             "printinneritn": printinneritn,
             "kappa": kappa,
             "kappatol": kappatol,
+            "backend": backend,
         },
+        "backend": "numpy" if kernels is None else "numba",
         "kktViolations": kktViolations[: iteration + 1],
         "nInnerIters": nInnerIters[: iteration + 1],
         "nViolations": nViolations[: iteration + 1],
@@ -384,6 +410,27 @@ def tt_cp_apr_mu(  # noqa: PLR0912,PLR0913,PLR0915
     }
 
     return M, output
+
+
+def _select_mu_backend(
+    input_tensor: ttb.tensor | ttb.sptensor,
+    backend: Literal["auto", "numpy", "numba"],
+) -> SparseMUKernels | None:
+    """Return numba kernels for the MU solver, or None to use numpy."""
+    backend_lower = backend.lower()
+    if backend_lower == "numpy":
+        return None
+    if backend_lower == "auto":
+        if HAVE_NUMBA and isinstance(input_tensor, ttb.sptensor):
+            return SparseMUKernels(input_tensor)
+        return None
+    if backend_lower == "numba":
+        if not isinstance(input_tensor, ttb.sptensor):
+            raise ValueError("backend='numba' requires an sptensor input")
+        return SparseMUKernels(input_tensor)
+    raise ValueError(
+        f"backend must be 'auto', 'numpy' or 'numba' but received {backend}"
+    )
 
 
 def tt_cp_apr_pdnr(  # noqa: PLR0912,PLR0913,PLR0915

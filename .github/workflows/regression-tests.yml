@@ -33,7 +33,7 @@ jobs:
     - name: Install dev dependencies
       run: |
         python -m pip install --upgrade coverage sphinx_rtd_theme
-        pip install ".[dev]"
+        pip install ".[dev,numba]"
     - name: Run tests
       run: |
         coverage run --source pyttb -m pytest tests/
