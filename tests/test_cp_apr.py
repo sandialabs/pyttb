@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 import pyttb as ttb
+from pyttb._cp_apr_numba import HAVE_NUMBA
 from pyttb.cp_apr import (
     calc_partials,
     calculate_phi,
@@ -655,3 +656,84 @@ def test_cp_apr_negative_tests():
 
     with pytest.raises(ValueError):
         ttb.cp_apr(dense_tensor, rank=1, init="Bad initial guess")
+
+
+def _random_count_sptensor(shape, nnz, seed):
+    rng = np.random.default_rng(seed)
+    subs = np.unique(np.column_stack([rng.integers(0, d, nnz) for d in shape]), axis=0)
+    vals = rng.poisson(3.0, (subs.shape[0], 1)).astype(float) + 1.0
+    return ttb.sptensor(subs, vals, shape)
+
+
+def _random_init(shape, rank, seed):
+    rng = np.random.default_rng(seed)
+    return ttb.ktensor([rng.uniform(0.1, 1.0, (d, rank)) for d in shape])
+
+
+needs_numba = pytest.mark.skipif(not HAVE_NUMBA, reason="numba not installed")
+
+
+@needs_numba
+@pytest.mark.parametrize("shape", [(6, 5, 4), (5, 4, 3, 6), (7, 8)])
+def test_numba_kernels_match_numpy(shape):
+    from pyttb._cp_apr_numba import SparseMUKernels
+
+    X = _random_count_sptensor(shape, 40, seed=1)
+    M = _random_init(shape, 3, seed=2)
+    kernels = SparseMUKernels(X)
+    for n in range(len(shape)):
+        Pi = calculate_pi(X, M, 3, n, X.ndims)
+        expected = calculate_phi(X, M, 3, n, Pi, 1e-10)
+        np.testing.assert_allclose(
+            kernels.phi(M.factor_matrices, n, 1e-10), expected, rtol=1e-13
+        )
+    np.testing.assert_allclose(
+        kernels.loglikelihood(M.copy()), tt_loglikelihood(X, M.copy()), rtol=1e-13
+    )
+
+
+@needs_numba
+@pytest.mark.parametrize("shape", [(6, 5, 4), (5, 4, 3, 6)])
+def test_cpapr_mu_numba_matches_numpy(shape):
+    X = _random_count_sptensor(shape, 60, seed=3)
+    init = _random_init(shape, 2, seed=4)
+    kwargs = dict(rank=2, init=init, maxiters=50, printitn=0, kappa=1e-2)
+    M_np, _, out_np = ttb.cp_apr(X, backend="numpy", **kwargs)
+    M_nb, _, out_nb = ttb.cp_apr(X, backend="numba", **kwargs)
+    assert out_np["backend"] == "numpy"
+    assert out_nb["backend"] == "numba"
+    assert out_nb["params"]["backend"] == "numba"
+    np.testing.assert_array_equal(out_np["nInnerIters"], out_nb["nInnerIters"])
+    np.testing.assert_array_equal(out_np["nViolations"], out_nb["nViolations"])
+    np.testing.assert_allclose(M_nb.weights, M_np.weights, rtol=1e-9)
+    for a, b in zip(M_nb.factor_matrices, M_np.factor_matrices):
+        np.testing.assert_allclose(a, b, rtol=1e-9, atol=1e-14)
+    np.testing.assert_allclose(out_nb["obj"], out_np["obj"], rtol=1e-12)
+    # auto picks numba for sparse input when numba is installed
+    _, _, out_auto = ttb.cp_apr(X, **kwargs)
+    assert out_auto["backend"] == "numba"
+
+
+def test_cpapr_mu_backend_selection(sample_tensor1, default_init_ktensor):
+    tensorInstance, _ = sample_tensor1
+    # dense input always uses numpy under auto
+    _, _, output = ttb.cp_apr(
+        tensorInstance, rank=2, init=default_init_ktensor, printitn=0
+    )
+    assert output["backend"] == "numpy"
+    with pytest.raises(ValueError, match="requires an sptensor"):
+        ttb.cp_apr(
+            tensorInstance,
+            rank=2,
+            init=default_init_ktensor,
+            printitn=0,
+            backend="numba",
+        )
+    with pytest.raises(ValueError, match="backend must be"):
+        ttb.cp_apr(
+            tensorInstance,
+            rank=2,
+            init=default_init_ktensor,
+            printitn=0,
+            backend="cuda",
+        )

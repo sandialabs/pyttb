@@ -48,6 +48,9 @@ doc = [
     "sphinx-toolbox >= 3.9",
     "myst-nb>1.0",
 ]
+numba = [
+    "numba>=0.59",
+]
 profiling = [
     "gprof2dot",
     "graphviz",
@@ -118,7 +121,8 @@ module = [
     "scipy.sparse",
     "scipy.sparse.linalg",
     "scipy.optimize",
-    "numpy_groupies"
+    "numpy_groupies",
+    "numba",
 ]
 ignore_missing_imports = true
 
