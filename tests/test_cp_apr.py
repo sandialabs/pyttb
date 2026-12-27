@@ -286,19 +286,18 @@ def test_cpapr_pqnr(
     default_init_ktensor,
     rand_ktensor,
 ):
-    # Test case known to fail
+    # Test case with an empty slice
     tensorInstance, ktensorSolnInstance = sample_tensor1
     ktensorInitInstance = default_init_ktensor
 
-    with pytest.raises(AssertionError) as excinfo:
-        M, _, _ = ttb.cp_apr(
-            input_tensor=tensorInstance,
-            rank=2,
-            init=ktensorInitInstance,
-            algorithm="pqnr",
-        )
-    assert "ERROR: L-BFGS first iterate is bad" in str(excinfo)
+    M, _, _ = ttb.cp_apr(
+        input_tensor=tensorInstance,
+        rank=2,
+        init=ktensorInitInstance,
+        algorithm="pqnr",
+    )
     capsys.readouterr()
+    assert np.isclose(M.full().data, ktensorSolnInstance.full().data, rtol=1e-01).all()
 
     # Test simple case
     tensorInstance, ktensorSolnInstance = sample_tensor2
@@ -632,6 +631,65 @@ def test_getSearchDirPqnr():
     )
     # This only verifies that for the right shaped input nothing crashes. Doesn't verify correctness
     assert True
+
+
+@pytest.mark.parametrize("num_updates", [1, 2, 3, 5])
+def test_getSearchDirPqnr_matches_bfgs(num_updates):
+    """The L-BFGS direction equals the one of the explicit BFGS matrix."""
+    rng = np.random.default_rng(0)
+    rank, memory = 4, 3
+    hessian = rng.normal(size=(rank, rank))
+    hessian = hessian @ hessian.T + np.eye(rank)
+    delta_model = np.zeros((rank, memory))
+    delta_grad = np.zeros((rank, memory))
+    rho = np.zeros(memory)
+    for update in range(num_updates):
+        pos = update % memory
+        delta_model[:, pos] = rng.normal(size=rank)
+        delta_grad[:, pos] = hessian @ delta_model[:, pos]
+        rho[pos] = 1 / delta_model[:, pos].dot(delta_grad[:, pos])
+
+    scale = 1 / rho[pos] / delta_grad[:, pos].dot(delta_grad[:, pos])
+    inverse = scale * np.eye(rank)
+    for update in range(max(num_updates - memory, 0), num_updates):
+        k = update % memory
+        v = np.eye(rank) - rho[k] * np.outer(delta_grad[:, k], delta_model[:, k])
+        inverse = v.T @ inverse @ v
+        inverse += rho[k] * np.outer(delta_model[:, k], delta_model[:, k])
+
+    # Large model values, so that no variable is fixed at the bound
+    model_row = np.full(rank, 10.0)
+    gradient = rng.normal(size=rank)
+    direction = get_search_dir_pqnr(
+        model_row,
+        gradient,
+        1e-3,
+        delta_model,
+        delta_grad,
+        rho,
+        pos,
+        num_updates,
+        False,
+    )
+    np.testing.assert_allclose(direction, -inverse @ gradient)
+
+
+@pytest.mark.filterwarnings(
+    "ignore::UserWarning"
+)  # Ignores UserWarning "CP_APR: Line search failed, using multiplicative update step"
+@pytest.mark.parametrize("seed", range(4))
+@pytest.mark.parametrize("sparse", [False, True])
+def test_cpapr_pqnr_small_counts(seed, sparse):
+    """Small count data converges to a stationary point (used to assert)."""
+    rng = np.random.default_rng(seed)
+    data = ttb.tensor(np.floor(5 * rng.random((4, 3, 2))))
+    init = ttb.ktensor([rng.random((size, 2)) for size in data.shape])
+    if sparse:
+        data = data.to_sptensor()
+    _, _, output = ttb.cp_apr(
+        data, 2, algorithm="pqnr", init=init, printitn=0, maxiters=500, stoptol=1e-4
+    )
+    assert output["kktViolations"][-1] < 1e-4
 
 
 def test_cp_apr_negative_tests():

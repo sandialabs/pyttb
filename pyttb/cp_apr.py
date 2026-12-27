@@ -988,7 +988,7 @@ def tt_cp_apr_pqnr(  # noqa: PLR0912,PLR0913,PLR0915
                     tmp_delm: np.ndarray = m_row - m_rowOLD
                     tmp_delg: np.ndarray = gradM - gradOLD
                     tmp_delm_dot = tmp_delm.dot(tmp_delg.transpose())
-                    if not np.any(tmp_delm_dot == 0):
+                    if tmp_delm_dot > 0:
                         tmp_rho = 1 / tmp_delm_dot
                         delm[:, lbfgsPos] = tmp_delm
                         delg[:, lbfgsPos] = tmp_delg
@@ -1002,16 +1002,10 @@ def tt_cp_apr_pqnr(  # noqa: PLR0912,PLR0913,PLR0915
                                 "WARNING: skipping L-BFGS update, rho would be "
                                 f"1 / {tmp_delm * tmp_delg}"
                             )
-                        # Roll back lbfgsPos since it will increment later.
-                        if lbfgsPos == 0:
-                            if rho[lbfgsMem - 1] > 0:
-                                lbfgsPos = lbfgsMem - 1
-                            else:
-                                # Fatal error, should not happen.
-                                assert False, "ERROR: L-BFGS first iterate is bad"
-
-                        else:
-                            lbfgsPos -= 1
+                        # Roll back lbfgsPos since it will increment later. If no
+                        # update pair was stored yet, it points to an empty one and
+                        # the search direction is the projected gradient.
+                        lbfgsPos = (lbfgsPos - 1) % lbfgsMem
 
                     # Calculate search direction
                     search_dir = get_search_dir_pqnr(
@@ -1022,11 +1016,11 @@ def tt_cp_apr_pqnr(  # noqa: PLR0912,PLR0913,PLR0915
                         delg,
                         rho,
                         lbfgsPos,
-                        i,
+                        i + 1,
                         dispLineWarn,
                     )
 
-                    lbfgsPos = np.mod(lbfgsPos, lbfgsMem)
+                    lbfgsPos = (lbfgsPos + 1) % lbfgsMem
 
                     m_rowOLD = m_row
                     gradOLD = gradM
@@ -1035,7 +1029,7 @@ def tt_cp_apr_pqnr(  # noqa: PLR0912,PLR0913,PLR0915
                     # Start from a unit step length, decrease by 1/2,
                     # stop with sufficicent decrease of 1.0e-4 or at most 10 steps.
                     m_row, _, _, f_new, num_evals = tt_linesearch_prowsubprob(
-                        search_dir.transpose()[0],
+                        search_dir,
                         gradOLD.transpose(),
                         m_rowOLD,
                         1,
@@ -1623,9 +1617,7 @@ def get_search_dir_pqnr(  # noqa: PLR0913
     # fixedVars = find((m_row == 0) & (grad' > 0));
     # For the general case this works but is less clear and assumes m_row > 0:
     # fixedVars = find((grad' > 0) & (m_row <= min(epsActSet,grad')));
-    projGradStep = (model_row - gradModel.transpose()) * (
-        model_row - (gradModel.transpose() > 0).astype(float)
-    )
+    projGradStep = np.maximum(model_row - gradModel, 0)
     wk = np.linalg.norm(model_row - projGradStep)
     fixedVars = np.logical_and(gradModel > 0, (model_row <= np.minimum(epsActSet, wk)))
 
@@ -1646,10 +1638,7 @@ def get_search_dir_pqnr(  # noqa: PLR0913
     for _ in range(np.minimum(iters, lbfgsSize)):
         alpha[k] = rho[k] * (delta_model[:, k].transpose().dot(direction))
         direction -= alpha[k] * (delta_grad[:, k])
-        # TODO check mod
-        k = (
-            lbfgsSize - np.mod(1 - k, lbfgsSize) - 1
-        )  # -1 accounts for numpy indexing starting at 0 not 1
+        k = (k - 1) % lbfgsSize
 
     coef = (
         1
@@ -1659,7 +1648,7 @@ def get_search_dir_pqnr(  # noqa: PLR0913
     direction *= coef
 
     for _ in range(np.minimum(iters, lbfgsSize)):
-        k = np.mod(k, lbfgsSize)  # + 1
+        k = (k + 1) % lbfgsSize
         b = rho[k] * (delta_grad[:, k].transpose().dot(direction))
         direction += (alpha[k] - b) * (delta_model[:, k])
 
